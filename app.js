@@ -477,6 +477,7 @@ function normalise(data) {
     due: t.due || "",
     people: (t.people || []).map(String).filter(Boolean),
     help: (t.help || []).map(String).filter(Boolean),
+    ...(t.status === "done" && t.doneAt ? { doneAt: String(t.doneAt) } : {}),
   }));
   return { about: data.about || "", tasks };
 }
@@ -493,8 +494,8 @@ function changes() {
     if (!b) return out.push(["add", `Added #${i + 1}: ${t.title}`]);
     if (b.t.status !== t.status) out.push([t.status === "done" ? "done" : "status", `${t.title}: ${b.t.status} → ${t.status}`]);
     if (b.i !== i) out.push(["move", `${t.title}: #${b.i + 1} → #${i + 1}`]);
-    const { status: _s, ...x } = t;
-    const { status: _b, ...y } = b.t;
+    const { status: _s, doneAt: _d, ...x } = t;
+    const { status: _b, doneAt: _e, ...y } = b.t;
     if (!same(x, y)) out.push(["edit", `Edited: ${t.title}`]);
   });
   state.base.tasks.forEach((t) => {
@@ -552,22 +553,37 @@ function mainScreen() {
   const notDone = (t) => t.status !== "done";
   const filters = [
     ["open", "Not done", notDone],
+    ["done", "Done", (t) => t.status === "done"],
     ["all", "All", () => true],
     ["overdue", "Overdue", (t) => notDone(t) && t.due && t.due < today],
     ["week", "Due in 7 days", (t) => notDone(t) && t.due && t.due <= week],
     ["not started", "To do", (t) => t.status === "not started"],
     ["in progress", "Doing", (t) => t.status === "in progress"],
-    ["done", "Done", (t) => t.status === "done"],
   ];
   const test = (filters.find((f) => f[0] === state.filter) || filters[0])[2];
   let shown = tasks.map((t, i) => ({ t, i })).filter(({ t }) => test(t));
-  if (state.sort === "due") {
+  if (state.filter === "done") {
+    shown.sort((a, b) => (b.t.doneAt || "").localeCompare(a.t.doneAt || "") || a.i - b.i);
+  } else if (state.sort === "due") {
     // Soonest first; tasks with no date go last, in priority order.
     shown.sort((a, b) => (a.t.due || "9999") .localeCompare(b.t.due || "9999") || a.i - b.i);
   }
   const list = h("ol", { class: "tasks" });
   shown.forEach(({ t, i }) => list.append(taskCard(t, i)));
-  if (!list.children.length) list.append(h("li", { class: "empty" }, "Nothing here."));
+  if (!list.children.length) list.append(h("li", { class: "empty" }, state.filter === "open" ? "All done. 🎉" : "Nothing here."));
+  const finished = tasks
+    .map((t, i) => ({ t, i }))
+    .filter(({ t }) => t.status === "done")
+    .sort((a, b) => (b.t.doneAt || "").localeCompare(a.t.doneAt || "") || a.i - b.i);
+  const completed =
+    state.filter === "open" && finished.length
+      ? h(
+          "details",
+          { class: "completed", open: state.showCompleted || null, ontoggle: (e) => (state.showCompleted = e.target.open) },
+          h("summary", null, `Completed (${finished.length})`),
+          h("ol", { class: "tasks" }, finished.map(({ t, i }) => taskCard(t, i)))
+        )
+      : null;
   const setView = (k, v) => {
     state[k] = v;
     writeLocal("tt.view", { filter: state.filter, sort: state.sort });
@@ -620,7 +636,7 @@ function mainScreen() {
         ].map(([k, label]) => h("button", { class: state.sort === k ? "on" : "", "aria-pressed": String(state.sort === k), onclick: () => setView("sort", k) }, label))
       )
     ),
-    h("main", null, list),
+    h("main", null, list, completed),
     h("button", { class: "fab", "aria-label": "Add task", onclick: () => editScreen(null) }, "+"),
     bar
   );
@@ -648,7 +664,8 @@ function taskCard(t, i) {
         "span",
         { class: "meta" },
         h("span", { class: "pill " + statusClass(t.status) }, t.status),
-        t.due ? h("span", { class: "due" + (t.status !== "done" && t.due < todayISO() ? " late" : "") }, dueText(t)) : null,
+        t.status === "done" && t.doneAt ? h("span", { class: "donedate" }, "✓ done " + shortDate(t.doneAt)) : null,
+        t.due && t.status !== "done" ? h("span", { class: "due" + (t.due < todayISO() ? " late" : "") }, dueText(t)) : null,
         t.people.length ? h("span", null, "👤 " + t.people.length) : null
       )
     )
@@ -666,6 +683,8 @@ function taskCard(t, i) {
           class: t.status === s ? "on " + statusClass(s) : "",
           "aria-pressed": String(t.status === s),
           onclick: () => {
+            if (s === "done" && t.status !== "done") t.doneAt = todayISO();
+            if (s !== "done") delete t.doneAt;
             t.status = s;
             changed();
           },
@@ -719,6 +738,10 @@ function addDays(iso, n) {
   const d = new Date(iso + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
+}
+
+function shortDate(iso) {
+  return new Date(iso + "T00:00:00Z").toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
 }
 
 function dueText(t) {
@@ -919,7 +942,13 @@ function settingsScreen() {
     h(
       "main",
       { class: "pad" },
-      h("section", null, h("h3", null, "Where the list lives"), h("p", null, `${s.repo}, branch ${s.branch}, ${s.path}`)),
+      h(
+        "section",
+        null,
+        h("h3", null, "Where the list lives"),
+        h("p", null, `${s.repo}, branch ${s.branch}, ${s.path}`),
+        h("p", null, h("a", { href: `https://github.com/${s.repo}/commits/${encodeURIComponent(s.branch)}`, target: "_blank", rel: "noopener noreferrer" }, "Save history on GitHub"), " · each save is one entry. The file itself is encrypted, so GitHub shows only scrambled text.")
+      ),
       h("section", null, h("h3", null, "Keys that open the list"), h("ul", null, keys), addPk, newRec),
       h("section", null, h("h3", null, "GitHub token"), h("div", { class: "row" }, newToken, tokBtn)),
       h("section", null, h("h3", null, "This phone"), h("p", { class: "muted" }, "Locks after a minute in the background."), exportBtn, forget)

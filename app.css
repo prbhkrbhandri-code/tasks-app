@@ -113,3 +113,8 @@ ul.diff li { display: flex; gap: .6rem; padding: .45rem 0; border-bottom: 1px so
 .filters { scrollbar-width: none; }
 .filters .chip, .seg.small button { flex: none; white-space: nowrap; }
 header.top h1 { font-size: 1.3rem; line-height: 1.2; }
+
+.completed { max-width: 640px; margin: 1rem auto 0; padding: 0 1rem; }
+.completed > summary { cursor: pointer; color: var(--muted); font-weight: 600; padding: .6rem 0; list-style-position: inside; }
+.completed ol.tasks { padding: 0; }
+.donedate { color: var(--done); font-weight: 600; }
