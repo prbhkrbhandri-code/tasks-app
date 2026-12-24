@@ -247,6 +247,20 @@ function header(title, sub) {
   return h("header", { class: "top" }, h("div", null, h("h1", null, title), sub ? h("p", { class: "sub" }, sub) : null));
 }
 
+// Phone keyboards add spaces, long dashes and full links. Accept all of them.
+function clean(v) {
+  return v.normalize("NFKC").replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\s+/g, "");
+}
+function cleanRepo(v) {
+  return clean(v)
+    .replace(/^(https?:\/\/)?(www\.)?github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/\/+$/, "")
+    .split("/")
+    .slice(0, 2)
+    .join("/");
+}
+
 function connectScreen() {
   const s = state.settings;
   const repo = h("input", { value: s.repo || "", placeholder: "owner/repo", autocapitalize: "off", autocomplete: "off", spellcheck: "false" });
@@ -255,10 +269,12 @@ function connectScreen() {
   const token = h("input", { type: "password", placeholder: "github_pat_…", autocomplete: "off" });
   const go = h("button", { class: "primary wide" }, "Connect");
   go.onclick = busy(go, "Checking…", async () => {
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repo.value.trim())) throw new Error("Repository should look like owner/repo.");
+    const name = cleanRepo(repo.value);
+    if (!/^[\w.-]+\/[\w.-]+$/.test(name)) throw new Error(`Repository should look like owner/repo. Got "${repo.value}".`);
+    repo.value = name;
     if (!token.value.trim()) throw new Error("Paste your GitHub token.");
-    state.settings = { repo: repo.value.trim(), branch: branch.value.trim(), path: path.value.trim().replace(/^\/+/, "") };
-    state.token = token.value.trim();
+    state.settings = { repo: name, branch: clean(branch.value), path: clean(path.value).replace(/^\/+/, "") };
+    state.token = token.value.replace(/\s+/g, "");
     await checkAccess();
     writeLocal("tt.settings", state.settings);
     const remote = await fetchRemote();

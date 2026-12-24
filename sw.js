@@ -1,5 +1,5 @@
 // Keeps the app's own files on the phone so it opens offline. Never touches GitHub calls.
-const CACHE = "tasks-v1";
+const CACHE = "tasks-v2";
 const FILES = ["./", "index.html", "app.css", "app.js", "crypto.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {
