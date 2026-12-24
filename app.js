@@ -16,7 +16,8 @@ const state = {
   sha: null,
   base: null, // list as last saved on GitHub
   work: null, // list being edited
-  filter: "all",
+  filter: (readLocal("tt.view") || {}).filter || "open",
+  sort: (readLocal("tt.view") || {}).sort || "priority",
   open: new Set(),
   hiddenAt: 0,
 };
@@ -546,18 +547,32 @@ async function reopenKey(env) {
 function mainScreen() {
   const tasks = state.work.tasks;
   const done = tasks.filter((t) => t.status === "done").length;
+  const today = todayISO();
+  const week = addDays(today, 7);
+  const notDone = (t) => t.status !== "done";
   const filters = [
-    ["all", "All"],
-    ["not started", "To do"],
-    ["in progress", "Doing"],
-    ["done", "Done"],
+    ["open", "Not done", notDone],
+    ["all", "All", () => true],
+    ["overdue", "Overdue", (t) => notDone(t) && t.due && t.due < today],
+    ["week", "Due in 7 days", (t) => notDone(t) && t.due && t.due <= week],
+    ["not started", "To do", (t) => t.status === "not started"],
+    ["in progress", "Doing", (t) => t.status === "in progress"],
+    ["done", "Done", (t) => t.status === "done"],
   ];
+  const test = (filters.find((f) => f[0] === state.filter) || filters[0])[2];
+  let shown = tasks.map((t, i) => ({ t, i })).filter(({ t }) => test(t));
+  if (state.sort === "due") {
+    // Soonest first; tasks with no date go last, in priority order.
+    shown.sort((a, b) => (a.t.due || "9999") .localeCompare(b.t.due || "9999") || a.i - b.i);
+  }
   const list = h("ol", { class: "tasks" });
-  tasks.forEach((t, i) => {
-    if (state.filter !== "all" && t.status !== state.filter) return;
-    list.append(taskCard(t, i));
-  });
+  shown.forEach(({ t, i }) => list.append(taskCard(t, i)));
   if (!list.children.length) list.append(h("li", { class: "empty" }, "Nothing here."));
+  const setView = (k, v) => {
+    state[k] = v;
+    writeLocal("tt.view", { filter: state.filter, sort: state.sort });
+    mainScreen();
+  };
 
   const pending = dirty() ? changes() : [];
   const bar = pending.length
@@ -587,8 +602,22 @@ function mainScreen() {
     h(
       "nav",
       { class: "filters" },
-      filters.map(([k, label]) =>
-        h("button", { class: state.filter === k ? "chip on" : "chip", onclick: () => ((state.filter = k), mainScreen()) }, label)
+      filters.map(([k, label, f]) => {
+        const n = tasks.filter(f).length;
+        return h("button", { class: state.filter === k ? "chip on" : "chip", "aria-pressed": String(state.filter === k), onclick: () => setView("filter", k) }, `${label} ${n}`);
+      })
+    ),
+    h(
+      "div",
+      { class: "sortbar" },
+      h("span", { class: "muted" }, `Showing ${shown.length} · sort by`),
+      h(
+        "div",
+        { class: "seg small", role: "group", "aria-label": "Sort" },
+        [
+          ["priority", "Priority"],
+          ["due", "Due date"],
+        ].map(([k, label]) => h("button", { class: state.sort === k ? "on" : "", "aria-pressed": String(state.sort === k), onclick: () => setView("sort", k) }, label))
       )
     ),
     h("main", null, list),
@@ -610,7 +639,7 @@ function taskCard(t, i) {
   const head = h(
     "button",
     { class: "card-head", "aria-expanded": String(open), onclick: toggle },
-    h("span", { class: "num" }, i + 1),
+    h("span", { class: "num", title: "Priority " + (i + 1) }, "P" + (i + 1)),
     h(
       "span",
       { class: "title" },
@@ -619,7 +648,7 @@ function taskCard(t, i) {
         "span",
         { class: "meta" },
         h("span", { class: "pill " + statusClass(t.status) }, t.status),
-        t.due ? h("span", { class: "due" + (t.status !== "done" && t.due < todayISO() ? " late" : "") }, "due " + t.due) : null,
+        t.due ? h("span", { class: "due" + (t.status !== "done" && t.due < todayISO() ? " late" : "") }, dueText(t)) : null,
         t.people.length ? h("span", null, "👤 " + t.people.length) : null
       )
     )
@@ -665,7 +694,9 @@ function taskCard(t, i) {
           )
         )
       : null,
-    h(
+    state.sort !== "priority"
+      ? h("div", { class: "row wrap order" }, h("span", { class: "muted grow" }, `Priority ${i + 1}. Sort by Priority to move it.`), h("button", { onclick: () => editScreen(t.id) }, "Edit"))
+      : h(
       "div",
       { class: "row wrap order" },
       h("button", { disabled: i === 0, onclick: () => move(i, 0) }, "⤒ Top"),
@@ -680,7 +711,24 @@ function taskCard(t, i) {
 }
 
 function todayISO() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+function addDays(iso, n) {
+  const d = new Date(iso + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function dueText(t) {
+  const days = Math.round((Date.parse(t.due + "T00:00:00Z") - Date.parse(todayISO() + "T00:00:00Z")) / 86400000);
+  const date = new Date(t.due + "T00:00:00Z").toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
+  if (t.status === "done") return "due " + date;
+  if (days < 0) return `${date} · ${-days} day${days === -1 ? "" : "s"} late`;
+  if (days === 0) return `${date} · today`;
+  if (days === 1) return `${date} · tomorrow`;
+  return `${date} · in ${days} days`;
 }
 
 function changed() {
