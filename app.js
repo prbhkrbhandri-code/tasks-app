@@ -1,0 +1,866 @@
+import * as C from "./crypto.js";
+
+// ---- setup ------------------------------------------------------------------------------
+
+const STATUSES = ["not started", "in progress", "done"];
+const LOCK_AFTER_MS = 60 * 1000;
+const FORMAT = "tasks-v1";
+
+const root = document.getElementById("app");
+
+const state = {
+  settings: readLocal("tt.settings") || {},
+  dk: null, // data key, only in memory while unlocked
+  token: null,
+  wraps: null,
+  sha: null,
+  base: null, // list as last saved on GitHub
+  work: null, // list being edited
+  filter: "all",
+  open: new Set(),
+  hiddenAt: 0,
+};
+
+function readLocal(k) {
+  try {
+    return JSON.parse(localStorage.getItem(k));
+  } catch (_) {
+    return null;
+  }
+}
+const writeLocal = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+
+// ---- tiny DOM helper --------------------------------------------------------------------
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else if (k === "value") el.value = v;
+    else if (k === "style") el.style.cssText = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    el.append(kid instanceof Node ? kid : String(kid));
+  }
+  return el;
+}
+
+function screen(...kids) {
+  root.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
+  window.scrollTo(0, 0);
+}
+
+// Text with http(s) links made clickable. Nothing is parsed as HTML.
+function linkify(text) {
+  const parts = String(text).split(/(https?:\/\/[^\s)]+)/g);
+  return parts.map((p, i) => (i % 2 ? h("a", { href: p, target: "_blank", rel: "noopener noreferrer" }, shortUrl(p)) : p));
+}
+function shortUrl(u) {
+  try {
+    const x = new URL(u);
+    return x.host + (x.pathname.length > 24 ? x.pathname.slice(0, 22) + "…" : x.pathname);
+  } catch (_) {
+    return u;
+  }
+}
+
+let toastTimer;
+function toast(msg, bad) {
+  let t = document.getElementById("toast");
+  if (!t) document.body.append((t = h("div", { id: "toast", role: "status" })));
+  t.textContent = msg;
+  t.className = bad ? "show bad" : "show";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = ""), 3500);
+}
+
+function busy(btn, label, fn) {
+  return async (...a) => {
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = label;
+    try {
+      await fn(...a);
+    } catch (e) {
+      toast(e.message || String(e), true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  };
+}
+
+function ask(title, body, okLabel = "Confirm", danger = false) {
+  return new Promise((resolve) => {
+    const close = (v) => {
+      dlg.remove();
+      resolve(v);
+    };
+    const dlg = h(
+      "div",
+      { class: "sheet-wrap", onclick: (e) => e.target === dlg && close(false) },
+      h(
+        "div",
+        { class: "sheet", role: "dialog", "aria-modal": "true" },
+        h("h2", null, title),
+        body,
+        h(
+          "div",
+          { class: "row end" },
+          h("button", { class: "ghost", onclick: () => close(false) }, "Cancel"),
+          h("button", { class: danger ? "danger" : "primary", onclick: () => close(true) }, okLabel)
+        )
+      )
+    );
+    document.body.append(dlg);
+  });
+}
+
+// ---- GitHub -----------------------------------------------------------------------------
+
+async function gh(method, url, body) {
+  const r = await fetch("https://api.github.com" + url, {
+    method,
+    cache: "no-store",
+    headers: {
+      Authorization: "Bearer " + state.token,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let j = null;
+  try {
+    j = await r.json();
+  } catch (_) {}
+  if (!r.ok) {
+    const e = new Error((j && j.message) || "GitHub said " + r.status);
+    e.status = r.status;
+    throw e;
+  }
+  return j;
+}
+
+const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
+
+async function checkAccess() {
+  const { repo, branch } = state.settings;
+  try {
+    await gh("GET", `/repos/${repo}`);
+  } catch (e) {
+    if (e.status === 401) throw new Error("GitHub did not accept the token.");
+    if (e.status === 404) throw new Error(`Can't see ${repo}. Check the name and that the token can read it.`);
+    throw e;
+  }
+  try {
+    await gh("GET", `/repos/${repo}/branches/${encodeURIComponent(branch)}`);
+  } catch (e) {
+    if (e.status === 404) throw new Error(`Branch "${branch}" doesn't exist in ${repo}.`);
+    throw e;
+  }
+}
+
+async function fetchRemote() {
+  const { repo, branch, path } = state.settings;
+  try {
+    const j = await gh("GET", `/repos/${repo}/contents/${encPath(path)}?ref=${encodeURIComponent(branch)}`);
+    const env = JSON.parse(C.utf8d(C.b64d(j.content.replace(/\s/g, ""))));
+    if (env.format !== FORMAT) throw new Error("That file isn't an encrypted task list.");
+    return { env, sha: j.sha };
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
+}
+
+async function putRemote(env, sha, message) {
+  const { repo, branch, path } = state.settings;
+  const j = await gh("PUT", `/repos/${repo}/contents/${encPath(path)}`, {
+    message,
+    branch,
+    content: C.b64e(C.utf8e(JSON.stringify(env, null, 1) + "\n")),
+    ...(sha ? { sha } : {}),
+  });
+  return j.content.sha;
+}
+
+async function envelope(data) {
+  const box = await C.encryptJSON(state.dk, data);
+  return {
+    format: FORMAT,
+    note: "Encrypted task list. It opens only with its owner's passkey or recovery phrase.",
+    wraps: state.wraps,
+    iv: box.iv,
+    ciphertext: box.ct,
+  };
+}
+
+const openEnvelope = (env) => C.decryptJSON(state.dk, { iv: env.iv, ct: env.ciphertext });
+
+// ---- this phone's encrypted store -------------------------------------------------------
+
+async function storeVault() {
+  writeLocal("tt.vault", {
+    wraps: state.wraps,
+    token: await C.encryptJSON(state.dk, state.token),
+    cache: await C.encryptJSON(state.dk, { base: state.base, sha: state.sha }),
+    draft: dirty() ? await C.encryptJSON(state.dk, state.work) : null,
+  });
+}
+
+async function storeDraft() {
+  const v = readLocal("tt.vault");
+  if (!v || !state.dk) return;
+  v.draft = dirty() ? await C.encryptJSON(state.dk, state.work) : null;
+  writeLocal("tt.vault", v);
+}
+
+function lock() {
+  state.dk = state.token = state.base = state.work = null;
+  state.open.clear();
+  document.querySelectorAll(".sheet-wrap").forEach((d) => d.remove());
+  start();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) state.hiddenAt = Date.now();
+  else if (state.dk && state.hiddenAt && Date.now() - state.hiddenAt > LOCK_AFTER_MS) lock();
+});
+
+// ---- screens: start, connect, create, unlock --------------------------------------------
+
+function start() {
+  const vault = readLocal("tt.vault");
+  if (vault && state.settings.repo) return lockScreen(vault);
+  connectScreen();
+}
+
+function header(title, sub) {
+  return h("header", { class: "top" }, h("div", null, h("h1", null, title), sub ? h("p", { class: "sub" }, sub) : null));
+}
+
+function connectScreen() {
+  const s = state.settings;
+  const repo = h("input", { value: s.repo || "", placeholder: "owner/repo", autocapitalize: "off", autocomplete: "off", spellcheck: "false" });
+  const branch = h("input", { value: s.branch || "tasks", autocapitalize: "off", spellcheck: "false" });
+  const path = h("input", { value: s.path || "tasks/tasks.enc.json", autocapitalize: "off", spellcheck: "false" });
+  const token = h("input", { type: "password", placeholder: "github_pat_…", autocomplete: "off" });
+  const go = h("button", { class: "primary wide" }, "Connect");
+  go.onclick = busy(go, "Checking…", async () => {
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo.value.trim())) throw new Error("Repository should look like owner/repo.");
+    if (!token.value.trim()) throw new Error("Paste your GitHub token.");
+    state.settings = { repo: repo.value.trim(), branch: branch.value.trim(), path: path.value.trim().replace(/^\/+/, "") };
+    state.token = token.value.trim();
+    await checkAccess();
+    writeLocal("tt.settings", state.settings);
+    const remote = await fetchRemote();
+    if (remote) remoteUnlockScreen(remote);
+    else createScreen();
+  });
+  screen(
+    header("Tasks", "Connect to the private repository that holds your list."),
+    h(
+      "main",
+      { class: "pad" },
+      h("label", null, "Repository", repo),
+      h("label", null, "Branch", branch),
+      h("label", null, "File", path),
+      h("label", null, "GitHub token", token, h("small", null, "A fine-grained token with Contents read and write on that repository only. It is stored on this phone encrypted, and sent only to api.github.com.")),
+      go
+    )
+  );
+}
+
+function createScreen() {
+  let imported = null;
+  const file = h("input", { type: "file", accept: "application/json,.json" });
+  const info = h("p", { class: "muted" }, "No list yet. Import your tasks file, or start empty.");
+  file.onchange = async () => {
+    try {
+      const data = JSON.parse(await file.files[0].text());
+      if (!Array.isArray(data.tasks)) throw new Error("That file has no tasks list.");
+      imported = normalise(data);
+      info.textContent = `Ready: ${imported.tasks.length} tasks.`;
+    } catch (e) {
+      imported = null;
+      toast(e.message, true);
+    }
+  };
+  const go = h("button", { class: "primary wide" }, "Set up fingerprint and encrypt");
+  go.onclick = busy(go, "Waiting for fingerprint…", async () => {
+    if (!C.passkeysAvailable()) throw new Error("This browser can't use passkeys. Open the app in Chrome.");
+    const data = imported || { about: "", tasks: [] };
+    state.dk = await C.newDataKey();
+    const pk = await C.addPasskey(state.dk, deviceLabel());
+    const phrase = C.newPhrase();
+    const rec = await C.recoveryWrap(state.dk, phrase);
+    state.wraps = [pk, rec];
+    await phraseScreen(phrase);
+    try {
+      const env = await envelope(data);
+      const ok = await ask(
+        "Save to GitHub?",
+        h("p", null, `This creates the encrypted list (${data.tasks.length} tasks) at ${state.settings.path} on the ${state.settings.branch} branch of ${state.settings.repo}.`),
+        "Save"
+      );
+      if (!ok) throw new Error("Not saved. Nothing was sent to GitHub.");
+      state.sha = await putRemote(env, null, "Add encrypted task list");
+    } catch (e) {
+      createScreen();
+      throw e;
+    }
+    state.base = data;
+    state.work = clone(data);
+    await storeVault();
+    toast("Encrypted and saved.");
+    mainScreen();
+  });
+  screen(
+    header("New encrypted list", state.settings.repo),
+    h(
+      "main",
+      { class: "pad" },
+      info,
+      h("label", null, "Tasks file (optional)", file),
+      h("p", { class: "muted" }, "Next, your phone asks for your fingerprint twice: once to make a passkey, once to make the encryption key. Then you get a recovery phrase to write down."),
+      go
+    )
+  );
+}
+
+function phraseScreen(phrase) {
+  return new Promise((resolve) => {
+    const last = phrase.split("-").pop();
+    const check = h("input", { autocapitalize: "characters", autocomplete: "off", spellcheck: "false", placeholder: "last five characters" });
+    const go = h("button", { class: "primary wide", disabled: true }, "I have written it down");
+    check.oninput = () => (go.disabled = C.normPhrase(check.value) !== C.normPhrase(last));
+    go.onclick = () => resolve();
+    screen(
+      header("Recovery phrase"),
+      h(
+        "main",
+        { class: "pad" },
+        h("p", null, "Write this on paper and keep it somewhere safe. It opens your list if you lose this phone. It is shown only now; nobody else has it and it can't be recovered."),
+        h("p", { class: "phrase" }, phrase),
+        h("label", null, "Type the last group to confirm", check),
+        go
+      )
+    );
+  });
+}
+
+function remoteUnlockScreen(remote) {
+  const phrase = h("input", { autocapitalize: "characters", autocomplete: "off", spellcheck: "false", placeholder: "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" });
+  const fp = h("button", { class: "primary wide" }, "Unlock with fingerprint");
+  const rp = h("button", { class: "wide" }, "Unlock with recovery phrase");
+  const finish = async (dk, usedPhrase) => {
+    state.dk = dk;
+    state.wraps = remote.env.wraps;
+    state.sha = remote.sha;
+    state.base = normalise(await openEnvelope(remote.env));
+    state.work = clone(state.base);
+    await storeVault();
+    if (usedPhrase) await offerPasskey();
+    mainScreen();
+  };
+  fp.onclick = busy(fp, "Waiting for fingerprint…", async () => finish(await C.unlockWithPasskey(remote.env.wraps), false));
+  rp.onclick = busy(rp, "Checking…", async () => finish(await C.unlockWithPhrase(remote.env.wraps, phrase.value), true));
+  screen(
+    header("Unlock your list", state.settings.repo),
+    h("main", { class: "pad" }, fp, h("p", { class: "muted center" }, "or"), h("label", null, "Recovery phrase", phrase), rp)
+  );
+}
+
+function lockScreen(vault) {
+  const fp = h("button", { class: "primary wide big" }, "Unlock");
+  const phrase = h("input", { autocapitalize: "characters", autocomplete: "off", spellcheck: "false", placeholder: "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" });
+  const rp = h("button", { class: "wide" }, "Use recovery phrase");
+  const finish = async (dk) => {
+    state.dk = dk;
+    state.wraps = vault.wraps;
+    state.token = await C.decryptJSON(dk, vault.token);
+    const cache = await C.decryptJSON(dk, vault.cache);
+    state.base = normalise(cache.base);
+    state.sha = cache.sha;
+    state.work = vault.draft ? normalise(await C.decryptJSON(dk, vault.draft)) : clone(state.base);
+    mainScreen();
+    refresh(true);
+  };
+  fp.onclick = busy(fp, "Waiting for fingerprint…", async () => finish(await C.unlockWithPasskey(vault.wraps)));
+  rp.onclick = busy(rp, "Checking…", async () => finish(await C.unlockWithPhrase(vault.wraps, phrase.value)));
+  const forget = h("button", { class: "link" }, "Forget this phone");
+  forget.onclick = async () => {
+    if (await ask("Forget this phone?", h("p", null, "Removes the encrypted copy and token from this phone. The list on GitHub is not touched."), "Forget", true)) {
+      localStorage.removeItem("tt.vault");
+      connectScreen();
+    }
+  };
+  screen(
+    h(
+      "main",
+      { class: "pad lock" },
+      h("div", { class: "lockmark", "aria-hidden": "true" }, "🔒"),
+      h("h1", null, "Tasks"),
+      h("p", { class: "muted" }, "Locked"),
+      fp,
+      h("details", null, h("summary", null, "Lost your fingerprint key?"), h("label", null, "Recovery phrase", phrase), rp, forget)
+    )
+  );
+}
+
+async function offerPasskey() {
+  const ok = await ask(
+    "Add this phone's fingerprint?",
+    h("p", null, "So next time it opens with your fingerprint instead of the phrase. This saves a new key to GitHub; the list itself doesn't change."),
+    "Add"
+  );
+  if (!ok) return;
+  try {
+    const pk = await C.addPasskey(state.dk, deviceLabel());
+    await saveWraps([...state.wraps, pk], "Add a passkey to the encrypted task list");
+    toast("Fingerprint added.");
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function saveWraps(wraps, message) {
+  const old = state.wraps;
+  state.wraps = wraps;
+  try {
+    state.sha = await putRemote(await envelope(state.base), state.sha, message);
+    await storeVault();
+  } catch (e) {
+    state.wraps = old;
+    throw conflictError(e);
+  }
+}
+
+function deviceLabel() {
+  const m = navigator.userAgent.match(/Android[^;)]*;\s*([^;)]+)/);
+  return (m ? m[1].trim() : "phone") + ", " + new Date().toISOString().slice(0, 10);
+}
+
+// ---- data -------------------------------------------------------------------------------
+
+function normalise(data) {
+  const tasks = (data.tasks || []).map((t, i) => ({
+    id: String(t.id || "t" + Date.now().toString(36) + i),
+    title: String(t.title || "").trim(),
+    issues: (t.issues || []).map(Number).filter((n) => n > 0),
+    status: STATUSES.includes(t.status) ? t.status : "not started",
+    due: t.due || "",
+    people: (t.people || []).map(String).filter(Boolean),
+    help: (t.help || []).map(String).filter(Boolean),
+  }));
+  return { about: data.about || "", tasks };
+}
+
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const dirty = () => state.work && state.base && !same(state.work, state.base);
+
+function changes() {
+  const out = [];
+  const before = new Map(state.base.tasks.map((t, i) => [t.id, { t, i }]));
+  const after = new Map(state.work.tasks.map((t, i) => [t.id, { t, i }]));
+  state.work.tasks.forEach((t, i) => {
+    const b = before.get(t.id);
+    if (!b) return out.push(["add", `Added #${i + 1}: ${t.title}`]);
+    if (b.t.status !== t.status) out.push([t.status === "done" ? "done" : "status", `${t.title}: ${b.t.status} → ${t.status}`]);
+    if (b.i !== i) out.push(["move", `${t.title}: #${b.i + 1} → #${i + 1}`]);
+    const { status: _s, ...x } = t;
+    const { status: _b, ...y } = b.t;
+    if (!same(x, y)) out.push(["edit", `Edited: ${t.title}`]);
+  });
+  state.base.tasks.forEach((t) => {
+    if (!after.has(t.id)) out.push(["remove", `Removed: ${t.title}`]);
+  });
+  return out;
+}
+
+function conflictError(e) {
+  if (e.status === 409 || (e.status === 422 && /sha/i.test(e.message))) {
+    const x = new Error("The list changed on GitHub since you opened it. Tap refresh, then make your change again.");
+    x.conflict = true;
+    return x;
+  }
+  return e;
+}
+
+async function refresh(quiet) {
+  try {
+    const remote = await fetchRemote();
+    if (!remote) throw new Error("The list is no longer on GitHub at " + state.settings.path + ".");
+    if (remote.sha === state.sha) return quiet ? null : toast("Up to date.");
+    if (dirty() && !(await ask("Newer list on GitHub", h("p", null, "The list changed on GitHub. Loading it discards your unsaved changes on this phone."), "Load it", true))) return;
+    state.dk = await reopenKey(remote.env);
+    state.wraps = remote.env.wraps;
+    state.sha = remote.sha;
+    state.base = normalise(await openEnvelope(remote.env));
+    state.work = clone(state.base);
+    await storeVault();
+    mainScreen();
+    toast("Loaded the latest list.");
+  } catch (e) {
+    if (!quiet) toast(e.message, true);
+    else toast("Offline: showing the copy on this phone.", true);
+  }
+}
+
+// The data key normally stays the same. Check it still opens the remote copy.
+async function reopenKey(env) {
+  try {
+    await C.decryptJSON(state.dk, { iv: env.iv, ct: env.ciphertext });
+    return state.dk;
+  } catch (_) {
+    throw new Error("The list on GitHub uses a different key. Use Forget this phone, then unlock again.");
+  }
+}
+
+// ---- main screen ------------------------------------------------------------------------
+
+function mainScreen() {
+  const tasks = state.work.tasks;
+  const done = tasks.filter((t) => t.status === "done").length;
+  const filters = [
+    ["all", "All"],
+    ["not started", "To do"],
+    ["in progress", "Doing"],
+    ["done", "Done"],
+  ];
+  const list = h("ol", { class: "tasks" });
+  tasks.forEach((t, i) => {
+    if (state.filter !== "all" && t.status !== state.filter) return;
+    list.append(taskCard(t, i));
+  });
+  if (!list.children.length) list.append(h("li", { class: "empty" }, "Nothing here."));
+
+  const pending = dirty() ? changes() : [];
+  const bar = pending.length
+    ? h(
+        "div",
+        { class: "savebar" },
+        h("span", null, `${pending.length} unsaved change${pending.length > 1 ? "s" : ""}`),
+        h("button", { class: "ghost", onclick: discard }, "Undo all"),
+        h("button", { class: "primary", onclick: review }, "Review")
+      )
+    : null;
+
+  screen(
+    h(
+      "header",
+      { class: "top" },
+      h("div", null, h("h1", null, "Tasks"), h("p", { class: "sub" }, `${done} of ${tasks.length} done`)),
+      h(
+        "div",
+        { class: "row" },
+        h("button", { class: "icon", title: "Refresh", "aria-label": "Refresh", onclick: () => refresh(false) }, "⟳"),
+        h("button", { class: "icon", title: "Settings", "aria-label": "Settings", onclick: settingsScreen }, "⚙"),
+        h("button", { class: "icon", title: "Lock", "aria-label": "Lock", onclick: lock }, "🔒")
+      )
+    ),
+    h("div", { class: "progress", "aria-hidden": "true" }, h("div", { style: `width:${tasks.length ? (100 * done) / tasks.length : 0}%` })),
+    h(
+      "nav",
+      { class: "filters" },
+      filters.map(([k, label]) =>
+        h("button", { class: state.filter === k ? "chip on" : "chip", onclick: () => ((state.filter = k), mainScreen()) }, label)
+      )
+    ),
+    h("main", null, list),
+    h("button", { class: "fab", "aria-label": "Add task", onclick: () => editScreen(null) }, "+"),
+    bar
+  );
+}
+
+function statusClass(s) {
+  return "st-" + s.replace(" ", "-");
+}
+
+function taskCard(t, i) {
+  const open = state.open.has(t.id);
+  const toggle = () => {
+    open ? state.open.delete(t.id) : state.open.add(t.id);
+    mainScreen();
+  };
+  const head = h(
+    "button",
+    { class: "card-head", "aria-expanded": String(open), onclick: toggle },
+    h("span", { class: "num" }, i + 1),
+    h(
+      "span",
+      { class: "title" },
+      h("span", { class: "t" }, t.title),
+      h(
+        "span",
+        { class: "meta" },
+        h("span", { class: "pill " + statusClass(t.status) }, t.status),
+        t.due ? h("span", { class: "due" + (t.status !== "done" && t.due < todayISO() ? " late" : "") }, "due " + t.due) : null,
+        t.people.length ? h("span", null, "👤 " + t.people.length) : null
+      )
+    )
+  );
+  const li = h("li", { class: "card " + statusClass(t.status) + (open ? " open" : "") }, head);
+  if (!open) return li;
+
+  const seg = h(
+    "div",
+    { class: "seg", role: "group", "aria-label": "Status" },
+    STATUSES.map((s) =>
+      h(
+        "button",
+        {
+          class: t.status === s ? "on " + statusClass(s) : "",
+          "aria-pressed": String(t.status === s),
+          onclick: () => {
+            t.status = s;
+            changed();
+          },
+        },
+        s === "not started" ? "Not started" : s === "in progress" ? "In progress" : "Done"
+      )
+    )
+  );
+
+  const repo = state.settings.repo;
+  const body = h(
+    "div",
+    { class: "card-body" },
+    seg,
+    t.people.length ? h("section", null, h("h3", null, "Talk to"), h("ul", { class: "people" }, t.people.map((p) => h("li", null, linkify(p))))) : null,
+    t.help.length ? h("section", null, h("h3", null, "Helps to know"), h("ul", { class: "help" }, t.help.map((x) => h("li", null, linkify(x))))) : null,
+    t.issues.length
+      ? h(
+          "section",
+          null,
+          h("h3", null, "GitHub"),
+          h(
+            "div",
+            { class: "row wrap" },
+            t.issues.map((n) => h("a", { class: "chip", href: `https://github.com/${repo}/issues/${n}`, target: "_blank", rel: "noopener noreferrer" }, "#" + n))
+          )
+        )
+      : null,
+    h(
+      "div",
+      { class: "row wrap order" },
+      h("button", { disabled: i === 0, onclick: () => move(i, 0) }, "⤒ Top"),
+      h("button", { disabled: i === 0, onclick: () => move(i, i - 1) }, "↑ Up"),
+      h("button", { disabled: i === state.work.tasks.length - 1, onclick: () => move(i, i + 1) }, "↓ Down"),
+      h("button", { onclick: () => moveTo(i) }, "Move to…"),
+      h("button", { onclick: () => editScreen(t.id) }, "Edit")
+    )
+  );
+  li.append(body);
+  return li;
+}
+
+function todayISO() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function changed() {
+  storeDraft();
+  mainScreen();
+}
+
+function move(from, to) {
+  const a = state.work.tasks;
+  const [t] = a.splice(from, 1);
+  a.splice(Math.max(0, Math.min(a.length, to)), 0, t);
+  changed();
+}
+
+async function moveTo(i) {
+  const n = state.work.tasks.length;
+  const input = h("input", { type: "number", min: "1", max: String(n), value: String(i + 1), inputmode: "numeric" });
+  if (!(await ask("Move to position", h("label", null, `1 to ${n}`, input), "Move"))) return;
+  const to = parseInt(input.value, 10);
+  if (to >= 1 && to <= n) move(i, to - 1);
+}
+
+async function discard() {
+  if (await ask("Undo all changes?", h("p", null, "Goes back to the list as saved on GitHub."), "Undo all", true)) {
+    state.work = clone(state.base);
+    changed();
+  }
+}
+
+async function review() {
+  const list = changes();
+  const icons = { add: "＋", remove: "−", done: "✓", status: "●", move: "↕", edit: "✎" };
+  const ok = await ask(
+    "Save these changes to GitHub?",
+    h(
+      "div",
+      null,
+      h("ul", { class: "diff" }, list.map(([k, text]) => h("li", { class: "d-" + k }, h("span", { class: "di" }, icons[k]), text))),
+      h("p", { class: "muted" }, `Encrypted on this phone, then committed to ${state.settings.branch} in ${state.settings.repo}.`)
+    ),
+    "Save to GitHub"
+  );
+  if (!ok) return;
+  try {
+    const env = await envelope(state.work);
+    state.sha = await putRemote(env, state.sha, "Update encrypted task list");
+    state.base = clone(state.work);
+    await storeVault();
+    toast("Saved to GitHub.");
+    mainScreen();
+  } catch (e) {
+    toast(conflictError(e).message, true);
+  }
+}
+
+// ---- add / edit -------------------------------------------------------------------------
+
+function editScreen(id) {
+  const existing = id ? state.work.tasks.find((t) => t.id === id) : null;
+  const t = existing || { id: "t" + Date.now().toString(36), title: "", issues: [], status: "not started", due: "", people: [], help: [] };
+  const title = h("textarea", { rows: "2", value: t.title });
+  const due = h("input", { type: "date", value: t.due });
+  const issues = h("input", { value: t.issues.join(", "), inputmode: "numeric", placeholder: "12, 15" });
+  const people = h("textarea", { rows: "4", value: t.people.join("\n"), placeholder: "Alok: decides\nLhakpa Lama (NAAMII): their side" });
+  const help = h("textarea", { rows: "5", value: t.help.join("\n"), placeholder: "Links, context, what must happen first" });
+  const pos = h("input", { type: "number", min: "1", inputmode: "numeric", value: existing ? "" : String(state.work.tasks.length + 1) });
+  const lines = (s) => s.value.split("\n").map((x) => x.trim()).filter(Boolean);
+
+  const save = () => {
+    if (!title.value.trim()) return toast("Give the task a title.", true);
+    const next = {
+      ...t,
+      title: title.value.trim(),
+      due: due.value,
+      issues: issues.value.split(/[^\d]+/).map(Number).filter((n) => n > 0),
+      people: lines(people),
+      help: lines(help),
+    };
+    const a = state.work.tasks;
+    if (existing) a[a.indexOf(existing)] = next;
+    else {
+      const p = Math.max(1, Math.min(a.length + 1, parseInt(pos.value, 10) || a.length + 1));
+      a.splice(p - 1, 0, next);
+      state.open.add(next.id);
+    }
+    changed();
+  };
+  const remove = async () => {
+    if (await ask("Remove this task?", h("p", null, t.title), "Remove", true)) {
+      state.work.tasks = state.work.tasks.filter((x) => x.id !== t.id);
+      changed();
+    }
+  };
+
+  screen(
+    h("header", { class: "top" }, h("h1", null, existing ? "Edit task" : "New task")),
+    h(
+      "main",
+      { class: "pad" },
+      h("label", null, "Task", title),
+      existing ? null : h("label", null, "Priority (position in the list)", pos),
+      h("label", null, "Due date (optional)", due),
+      h("label", null, "Talk to: one person per line, with why", people),
+      h("label", null, "Helps to know: one item per line; links work", help),
+      h("label", null, "GitHub issue numbers", issues),
+      h("p", { class: "muted" }, "Changes stay on this phone until you review and save them."),
+      h(
+        "div",
+        { class: "row end" },
+        existing ? h("button", { class: "danger", onclick: remove }, "Remove") : null,
+        h("span", { class: "grow" }),
+        h("button", { class: "ghost", onclick: mainScreen }, "Cancel"),
+        h("button", { class: "primary", onclick: save }, existing ? "Done" : "Add")
+      )
+    )
+  );
+  title.focus();
+}
+
+// ---- settings ---------------------------------------------------------------------------
+
+function settingsScreen() {
+  const s = state.settings;
+  const keys = state.wraps.map((w) =>
+    h("li", null, w.type === "passkey" ? `Fingerprint: ${w.label || "phone"}` : "Recovery phrase", h("small", null, " added " + (w.created || "")))
+  );
+
+  const addPk = h("button", { class: "wide" }, "Add this phone's fingerprint");
+  addPk.onclick = busy(addPk, "Waiting…", async () => {
+    const pk = await C.addPasskey(state.dk, deviceLabel());
+    if (!(await ask("Save the new key to GitHub?", h("p", null, "Adds a fingerprint key. The list itself doesn't change."), "Save"))) return;
+    await saveWraps([...state.wraps, pk], "Add a passkey to the encrypted task list");
+    toast("Fingerprint added.");
+    settingsScreen();
+  });
+
+  const newRec = h("button", { class: "wide" }, "Make a new recovery phrase");
+  newRec.onclick = busy(newRec, "Working…", async () => {
+    if (!(await ask("Replace the recovery phrase?", h("p", null, "The old phrase stops working once the new one is saved."), "Continue", true))) return;
+    const phrase = C.newPhrase();
+    const rec = await C.recoveryWrap(state.dk, phrase);
+    await phraseScreen(phrase);
+    try {
+      if (!(await ask("Save the new phrase's key to GitHub?", h("p", null, "The old phrase keeps working until you save. The list itself doesn't change."), "Save"))) return;
+      await saveWraps([...state.wraps.filter((w) => w.type !== "recovery"), rec], "Replace the recovery key of the encrypted task list");
+      toast("New recovery phrase saved.");
+    } finally {
+      settingsScreen();
+    }
+  });
+
+  const newToken = h("input", { type: "password", placeholder: "new token", autocomplete: "off" });
+  const tokBtn = h("button", null, "Change token");
+  tokBtn.onclick = busy(tokBtn, "Checking…", async () => {
+    const old = state.token;
+    state.token = newToken.value.trim();
+    try {
+      await checkAccess();
+    } catch (e) {
+      state.token = old;
+      throw e;
+    }
+    await storeVault();
+    newToken.value = "";
+    toast("Token changed.");
+  });
+
+  const exportBtn = h("button", { class: "wide" }, "Download an unencrypted copy");
+  exportBtn.onclick = async () => {
+    if (!(await ask("Download unencrypted?", h("p", null, "The file is readable by anyone who gets it. Delete it when you're done."), "Download", true))) return;
+    const blob = new Blob([JSON.stringify(state.base, null, 2)], { type: "application/json" });
+    const a = h("a", { href: URL.createObjectURL(blob), download: "tasks.json" });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+
+  const forget = h("button", { class: "danger wide" }, "Forget this phone");
+  forget.onclick = async () => {
+    if (await ask("Forget this phone?", h("p", null, "Removes the encrypted copy and token from this phone. The list on GitHub is not touched."), "Forget", true)) {
+      localStorage.removeItem("tt.vault");
+      state.dk = state.token = null;
+      connectScreen();
+    }
+  };
+
+  screen(
+    h("header", { class: "top" }, h("h1", null, "Settings"), h("button", { class: "ghost", onclick: mainScreen }, "Back")),
+    h(
+      "main",
+      { class: "pad" },
+      h("section", null, h("h3", null, "Where the list lives"), h("p", null, `${s.repo}, branch ${s.branch}, ${s.path}`)),
+      h("section", null, h("h3", null, "Keys that open the list"), h("ul", null, keys), addPk, newRec),
+      h("section", null, h("h3", null, "GitHub token"), h("div", { class: "row" }, newToken, tokBtn)),
+      h("section", null, h("h3", null, "This phone"), h("p", { class: "muted" }, "Locks after a minute in the background."), exportBtn, forget)
+    )
+  );
+}
+
+start();
