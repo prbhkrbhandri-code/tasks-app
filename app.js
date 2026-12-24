@@ -3,7 +3,6 @@ import * as C from "./crypto.js";
 // ---- setup ------------------------------------------------------------------------------
 
 const STATUSES = ["not started", "in progress", "done"];
-const LOCK_AFTER_MS = 60 * 1000;
 const FORMAT = "tasks-v1";
 
 const root = document.getElementById("app");
@@ -19,7 +18,8 @@ const state = {
   filter: (readLocal("tt.view") || {}).filter || "open",
   sort: (readLocal("tt.view") || {}).sort || "priority",
   open: new Set(),
-  hiddenAt: 0,
+  busy: 0, // fingerprint prompts and saves in progress; don't lock during them
+  tokenExpires: "",
 };
 
 function readLocal(k) {
@@ -87,11 +87,13 @@ function busy(btn, label, fn) {
     const old = btn.textContent;
     btn.disabled = true;
     btn.textContent = label;
+    state.busy++;
     try {
       await fn(...a);
     } catch (e) {
       toast(e.message || String(e), true);
     } finally {
+      state.busy--;
       btn.disabled = false;
       btn.textContent = old;
     }
@@ -211,7 +213,7 @@ const openEnvelope = (env) => C.decryptJSON(state.dk, { iv: env.iv, ct: env.ciph
 async function storeVault() {
   writeLocal("tt.vault", {
     wraps: state.wraps,
-    token: await C.encryptJSON(state.dk, state.token),
+    token: await C.encryptJSON(state.dk, { token: state.token, expires: state.tokenExpires || "" }),
     cache: await C.encryptJSON(state.dk, { base: state.base, sha: state.sha }),
     draft: dirty() ? await C.encryptJSON(state.dk, state.work) : null,
   });
@@ -231,10 +233,13 @@ function lock() {
   start();
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) state.hiddenAt = Date.now();
-  else if (state.dk && state.hiddenAt && Date.now() - state.hiddenAt > LOCK_AFTER_MS) lock();
-});
+// Lock as soon as the app is left: home button, app switch, screen off, opening a link.
+// Unsaved changes are kept, encrypted, and come back after unlocking.
+function lockIfLeft() {
+  if (document.hidden && state.dk && !state.busy) lock();
+}
+document.addEventListener("visibilitychange", lockIfLeft);
+window.addEventListener("pagehide", () => state.dk && !state.busy && lock());
 
 // ---- screens: start, connect, create, unlock --------------------------------------------
 
@@ -267,7 +272,8 @@ function connectScreen() {
   const repo = h("input", { value: s.repo || "", placeholder: "owner/repo", autocapitalize: "off", autocomplete: "off", spellcheck: "false" });
   const branch = h("input", { value: s.branch || "tasks", autocapitalize: "off", spellcheck: "false" });
   const path = h("input", { value: s.path || "tasks/tasks.enc.json", autocapitalize: "off", spellcheck: "false" });
-  const token = h("input", { type: "password", placeholder: "github_pat_…", autocomplete: "off" });
+  const token = h("input", { type: "password", placeholder: "ghp_… or github_pat_…", autocomplete: "off" });
+  const expires = h("input", { type: "date" });
   const go = h("button", { class: "primary wide" }, "Connect");
   go.onclick = busy(go, "Checking…", async () => {
     const name = cleanRepo(repo.value);
@@ -276,6 +282,7 @@ function connectScreen() {
     if (!token.value.trim()) throw new Error("Paste your GitHub token.");
     state.settings = { repo: name, branch: clean(branch.value), path: clean(path.value).replace(/^\/+/, "") };
     state.token = token.value.replace(/\s+/g, "");
+    state.tokenExpires = expires.value;
     await checkAccess();
     writeLocal("tt.settings", state.settings);
     const remote = await fetchRemote();
@@ -290,7 +297,8 @@ function connectScreen() {
       h("label", null, "Repository", repo),
       h("label", null, "Branch", branch),
       h("label", null, "File", path),
-      h("label", null, "GitHub token", token, h("small", null, "A fine-grained token with Contents read and write on that repository only. It is stored on this phone encrypted, and sent only to api.github.com.")),
+      h("label", null, "GitHub token", token, h("small", null, "Stored on this phone encrypted, and sent only to api.github.com.")),
+      h("label", null, "Token expires on", expires, h("small", null, "The date GitHub showed when you made the token. The app warns you a week before.")),
       go
     )
   );
@@ -403,7 +411,9 @@ function lockScreen(vault) {
   const finish = async (dk) => {
     state.dk = dk;
     state.wraps = vault.wraps;
-    state.token = await C.decryptJSON(dk, vault.token);
+    const tok = await C.decryptJSON(dk, vault.token);
+    state.token = typeof tok === "string" ? tok : tok.token;
+    state.tokenExpires = typeof tok === "string" ? "" : tok.expires || "";
     const cache = await C.decryptJSON(dk, vault.cache);
     state.base = normalise(cache.base);
     state.sha = cache.sha;
@@ -614,6 +624,9 @@ function mainScreen() {
         h("button", { class: "icon", title: "Lock", "aria-label": "Lock", onclick: lock }, "🔒")
       )
     ),
+    tokenDaysLeft() !== null && tokenDaysLeft() <= 7
+      ? h("button", { class: "notice" + (tokenDaysLeft() < 0 ? " bad" : ""), onclick: settingsScreen }, "GitHub token: " + tokenExpiryText() + " Tap to change it.")
+      : null,
     h("div", { class: "progress", "aria-hidden": "true" }, h("div", { style: `width:${tasks.length ? (100 * done) / tasks.length : 0}%` })),
     h(
       "nav",
@@ -740,6 +753,30 @@ function addDays(iso, n) {
   return d.toISOString().slice(0, 10);
 }
 
+function tokenDaysLeft() {
+  if (!state.tokenExpires) return null;
+  return Math.round((Date.parse(state.tokenExpires + "T00:00:00Z") - Date.parse(todayISO() + "T00:00:00Z")) / 86400000);
+}
+
+function tokenExpiryText() {
+  const d = tokenDaysLeft();
+  if (d === null) return "Expiry date not set.";
+  if (d < 0) return `Expired on ${shortDate(state.tokenExpires)}. Make a new token.`;
+  if (d === 0) return "Expires today.";
+  return `Expires ${shortDate(state.tokenExpires)}, in ${d} day${d === 1 ? "" : "s"}.`;
+}
+
+// Classic tokens report their scopes in a header; fine-grained tokens don't.
+async function tokenReach() {
+  const r = await fetch("https://api.github.com/user", {
+    cache: "no-store",
+    headers: { Authorization: "Bearer " + state.token, Accept: "application/vnd.github+json" },
+  });
+  if (r.status === 401) return { bad: true };
+  const scopes = r.headers.get("X-OAuth-Scopes");
+  return { classic: scopes !== null, scopes: (scopes || "").split(",").map((x) => x.trim()).filter(Boolean) };
+}
+
 function shortDate(iso) {
   return new Date(iso + "T00:00:00Z").toLocaleDateString(undefined, { day: "numeric", month: "short", timeZone: "UTC" });
 }
@@ -795,6 +832,7 @@ async function review() {
     "Save to GitHub"
   );
   if (!ok) return;
+  state.busy++;
   try {
     const env = await envelope(state.work);
     state.sha = await putRemote(env, state.sha, "Update encrypted task list");
@@ -804,6 +842,9 @@ async function review() {
     mainScreen();
   } catch (e) {
     toast(conflictError(e).message, true);
+  } finally {
+    state.busy--;
+    lockIfLeft();
   }
 }
 
@@ -903,20 +944,56 @@ function settingsScreen() {
     }
   });
 
+  const reach = h("p", { class: "muted" }, "Checking what this token can reach…");
+  tokenReach()
+    .then((r) => {
+      if (r.bad) {
+        reach.className = "warn bad";
+        reach.textContent = "GitHub no longer accepts this token. Make a new one and paste it below.";
+      } else if (r.classic && r.scopes.includes("repo")) {
+        reach.className = "warn";
+        reach.textContent =
+          "This is a classic token with the repo scope. It can read, change and delete every repository your GitHub account can reach, not only this list. Keep its expiry short, never paste it anywhere else, and delete it on GitHub at once if this phone is lost.";
+      } else if (r.classic) {
+        reach.className = "muted";
+        reach.textContent = "Classic token with scopes: " + (r.scopes.join(", ") || "none") + ".";
+      } else {
+        reach.className = "ok";
+        reach.textContent = "Fine-grained token: it reaches only the repositories chosen when it was made.";
+      }
+    })
+    .catch(() => (reach.textContent = "Couldn't check the token (offline?)."));
+
+  const expiry = h("p", { class: tokenDaysLeft() !== null && tokenDaysLeft() <= 7 ? "warn" : "" }, tokenExpiryText());
+  const expInput = h("input", { type: "date", value: state.tokenExpires || "" });
+  const expBtn = h("button", null, "Save date");
+  expBtn.onclick = busy(expBtn, "Saving…", async () => {
+    state.tokenExpires = expInput.value;
+    await storeVault();
+    settingsScreen();
+    toast("Expiry date saved.");
+  });
+
   const newToken = h("input", { type: "password", placeholder: "new token", autocomplete: "off" });
-  const tokBtn = h("button", null, "Change token");
+  const newExp = h("input", { type: "date" });
+  const tokBtn = h("button", { class: "wide" }, "Change token");
   tokBtn.onclick = busy(tokBtn, "Checking…", async () => {
     const old = state.token;
-    state.token = newToken.value.trim();
+    state.token = newToken.value.replace(/\s+/g, "");
+    if (!state.token) {
+      state.token = old;
+      throw new Error("Paste the new token first.");
+    }
     try {
       await checkAccess();
     } catch (e) {
       state.token = old;
       throw e;
     }
+    state.tokenExpires = newExp.value;
     await storeVault();
-    newToken.value = "";
     toast("Token changed.");
+    settingsScreen();
   });
 
   const exportBtn = h("button", { class: "wide" }, "Download an unencrypted copy");
@@ -950,8 +1027,19 @@ function settingsScreen() {
         h("p", null, h("a", { href: `https://github.com/${s.repo}/commits/${encodeURIComponent(s.branch)}`, target: "_blank", rel: "noopener noreferrer" }, "Save history on GitHub"), " · each save is one entry. The file itself is encrypted, so GitHub shows only scrambled text.")
       ),
       h("section", null, h("h3", null, "Keys that open the list"), h("ul", null, keys), addPk, newRec),
-      h("section", null, h("h3", null, "GitHub token"), h("div", { class: "row" }, newToken, tokBtn)),
-      h("section", null, h("h3", null, "This phone"), h("p", { class: "muted" }, "Locks after a minute in the background."), exportBtn, forget)
+      h(
+        "section",
+        null,
+        h("h3", null, "GitHub token"),
+        reach,
+        expiry,
+        h("label", null, "Expires on", h("div", { class: "row" }, expInput, expBtn)),
+        h("p", null, h("a", { href: "https://github.com/settings/tokens", target: "_blank", rel: "noopener noreferrer" }, "Your tokens on GitHub"), " · delete one there to stop it working at once."),
+        h("label", null, "New token", newToken),
+        h("label", null, "New token expires on", newExp),
+        tokBtn
+      ),
+      h("section", null, h("h3", null, "This phone"), h("p", { class: "muted" }, "Locks the moment you leave the app. Unsaved changes are kept, encrypted."), exportBtn, forget)
     )
   );
 }

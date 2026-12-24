@@ -118,3 +118,10 @@ header.top h1 { font-size: 1.3rem; line-height: 1.2; }
 .completed > summary { cursor: pointer; color: var(--muted); font-weight: 600; padding: .6rem 0; list-style-position: inside; }
 .completed ol.tasks { padding: 0; }
 .donedate { color: var(--done); font-weight: 600; }
+
+.warn { background: color-mix(in srgb, var(--doing) 14%, transparent); border-left: 4px solid var(--doing); padding: .6rem .75rem; border-radius: 8px; }
+.warn.bad { background: color-mix(in srgb, var(--bad) 14%, transparent); border-left-color: var(--bad); }
+.ok { background: color-mix(in srgb, var(--done) 14%, transparent); border-left: 4px solid var(--done); padding: .6rem .75rem; border-radius: 8px; }
+.notice { display: block; width: calc(100% - 2rem); max-width: 608px; margin: 0 auto .5rem; text-align: left; font-size: .85rem;
+  background: color-mix(in srgb, var(--doing) 16%, var(--card)); border-color: var(--doing); }
+.notice.bad { background: color-mix(in srgb, var(--bad) 16%, var(--card)); border-color: var(--bad); }

@@ -91,7 +91,7 @@ Rules that never change:
   - a passkey on the phone, through the WebAuthn PRF extension: the phone releases it only after a fingerprint, face or screen-lock check;
   - a recovery phrase shown once when the list is created. Write it on paper.
 - The GitHub token is kept on the phone, encrypted with the same key.
-- The app locks after a minute in the background. Nothing leaves the phone except the encrypted file, sent to api.github.com.
+- The app locks the moment you leave it. Unsaved changes are kept on the phone, encrypted. Nothing leaves the phone except the encrypted file, sent to api.github.com.
 - Lose both the passkey and the recovery phrase and the list cannot be opened by anyone.
 
 ## Install on Android
