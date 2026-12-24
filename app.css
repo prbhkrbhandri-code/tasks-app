@@ -112,3 +112,4 @@ ul.diff li { display: flex; gap: .6rem; padding: .45rem 0; border-bottom: 1px so
 .seg button.on:not([class*="st-"]) { background: var(--brand); color: var(--brand-ink); }
 .filters { scrollbar-width: none; }
 .filters .chip, .seg.small button { flex: none; white-space: nowrap; }
+header.top h1 { font-size: 1.3rem; line-height: 1.2; }

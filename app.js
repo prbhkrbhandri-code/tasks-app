@@ -283,7 +283,7 @@ function connectScreen() {
     else createScreen();
   });
   screen(
-    header("Tasks", "Connect to the private repository that holds your list."),
+    header("Prabhakar's Work", "Connect to the private repository that holds your list."),
     h(
       "main",
       { class: "pad" },
@@ -425,7 +425,7 @@ function lockScreen(vault) {
       "main",
       { class: "pad lock" },
       h("div", { class: "lockmark", "aria-hidden": "true" }, "🔒"),
-      h("h1", null, "Tasks"),
+      h("h1", null, "Prabhakar's Work"),
       h("p", { class: "muted" }, "Locked"),
       fp,
       h("details", null, h("summary", null, "Lost your fingerprint key?"), h("label", null, "Recovery phrase", phrase), rp, forget)
@@ -589,7 +589,7 @@ function mainScreen() {
     h(
       "header",
       { class: "top" },
-      h("div", null, h("h1", null, "Tasks"), h("p", { class: "sub" }, `${done} of ${tasks.length} done`)),
+      h("div", null, h("h1", null, "Prabhakar's Work"), h("p", { class: "sub" }, `${done} of ${tasks.length} done`)),
       h(
         "div",
         { class: "row" },
