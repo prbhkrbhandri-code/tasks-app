@@ -1,4 +1,5 @@
 import * as C from "./crypto.js";
+import * as I from "./inbox-crypto.js";
 
 // ---- setup ------------------------------------------------------------------------------
 
@@ -20,6 +21,13 @@ const state = {
   open: new Set(),
   busy: 0, // fingerprint prompts and saves in progress; don't lock during them
   tokenExpires: "",
+  inbox: null, // the list file's inbox section, as it will be saved: { publicKey, keys, created }
+  savedInbox: null, // the inbox section as last saved on GitHub
+  inboxKeys: null, // opened keys, only in memory while unlocked: { privateJwk, senders }
+  inboxWarning: "",
+  items: [], // inbox items read from GitHub
+  decided: new Map(), // inbox file path -> { sha, action, title }; cleared from GitHub on save
+  onMain: false,
 };
 
 function readLocal(k) {
@@ -54,6 +62,7 @@ function h(tag, attrs, ...kids) {
 }
 
 function screen(...kids) {
+  state.onMain = false;
   root.replaceChildren(...kids.flat().filter((k) => k != null && k !== false));
   window.scrollTo(0, 0);
 }
@@ -201,6 +210,7 @@ async function envelope(data) {
     format: FORMAT,
     note: "Encrypted task list. It opens only with its owner's passkey or recovery phrase.",
     wraps: state.wraps,
+    ...(state.inbox ? { inbox: state.inbox } : {}),
     iv: box.iv,
     ciphertext: box.ct,
   };
@@ -213,8 +223,9 @@ const openEnvelope = (env) => C.decryptJSON(state.dk, { iv: env.iv, ct: env.ciph
 async function storeVault() {
   writeLocal("tt.vault", {
     wraps: state.wraps,
+    inbox: state.inbox,
     token: await C.encryptJSON(state.dk, { token: state.token, expires: state.tokenExpires || "" }),
-    cache: await C.encryptJSON(state.dk, { base: state.base, sha: state.sha }),
+    cache: await C.encryptJSON(state.dk, { base: state.base, sha: state.sha, inbox: state.savedInbox }),
     draft: dirty() ? await C.encryptJSON(state.dk, state.work) : null,
   });
 }
@@ -223,11 +234,15 @@ async function storeDraft() {
   const v = readLocal("tt.vault");
   if (!v || !state.dk) return;
   v.draft = dirty() ? await C.encryptJSON(state.dk, state.work) : null;
+  v.inbox = state.inbox;
   writeLocal("tt.vault", v);
 }
 
 function lock() {
   state.dk = state.token = state.base = state.work = null;
+  state.inbox = state.savedInbox = state.inboxKeys = null;
+  state.items = [];
+  state.decided.clear();
   state.open.clear();
   document.querySelectorAll(".sheet-wrap").forEach((d) => d.remove());
   start();
@@ -392,9 +407,11 @@ function remoteUnlockScreen(remote) {
     state.sha = remote.sha;
     state.base = normalise(await openEnvelope(remote.env));
     state.work = clone(state.base);
+    await applyInbox(remote.env.inbox);
     await storeVault();
     if (usedPhrase) await offerPasskey();
     mainScreen();
+    refreshInbox();
   };
   fp.onclick = busy(fp, "Waiting for fingerprint…", async () => finish(await C.unlockWithPasskey(remote.env.wraps), false));
   rp.onclick = busy(rp, "Checking…", async () => finish(await C.unlockWithPhrase(remote.env.wraps, phrase.value), true));
@@ -418,6 +435,9 @@ function lockScreen(vault) {
     state.base = normalise(cache.base);
     state.sha = cache.sha;
     state.work = vault.draft ? normalise(await C.decryptJSON(dk, vault.draft)) : clone(state.base);
+    state.savedInbox = cache.inbox || null;
+    state.inbox = vault.inbox !== undefined ? vault.inbox : state.savedInbox;
+    await openInboxKeys();
     mainScreen();
     refresh(true);
   };
@@ -464,6 +484,7 @@ async function saveWraps(wraps, message) {
   state.wraps = wraps;
   try {
     state.sha = await putRemote(await envelope(state.base), state.sha, message);
+    state.savedInbox = clone(state.inbox);
     await storeVault();
   } catch (e) {
     state.wraps = old;
@@ -527,20 +548,228 @@ async function refresh(quiet) {
   try {
     const remote = await fetchRemote();
     if (!remote) throw new Error("The list is no longer on GitHub at " + state.settings.path + ".");
-    if (remote.sha === state.sha) return quiet ? null : toast("Up to date.");
-    if (dirty() && !(await ask("Newer list on GitHub", h("p", null, "The list changed on GitHub. Loading it discards your unsaved changes on this phone."), "Load it", true))) return;
-    state.dk = await reopenKey(remote.env);
-    state.wraps = remote.env.wraps;
-    state.sha = remote.sha;
-    state.base = normalise(await openEnvelope(remote.env));
-    state.work = clone(state.base);
-    await storeVault();
-    mainScreen();
-    toast("Loaded the latest list.");
+    const newList = remote.sha !== state.sha;
+    if (newList) {
+      if (dirty() || state.decided.size || inboxDirty()) {
+        const ok = await ask("Newer list on GitHub", h("p", null, "The list changed on GitHub. Loading it discards your unsaved changes on this phone."), "Load it", true);
+        if (!ok) return;
+      }
+      state.dk = await reopenKey(remote.env);
+      state.wraps = remote.env.wraps;
+      state.sha = remote.sha;
+      state.base = normalise(await openEnvelope(remote.env));
+      state.work = clone(state.base);
+      state.decided.clear();
+      await applyInbox(remote.env.inbox);
+      await storeVault();
+      if (!quiet) toast("Loaded the latest list.");
+    }
+    // Same list, but the inbox section may have been set up or changed from another phone.
+    if (!newList && !inboxDirty() && !same(remote.env.inbox || null, state.savedInbox)) {
+      await applyInbox(remote.env.inbox);
+      await storeVault();
+    }
+    const before = state.items.length;
+    await loadInbox();
+    if (state.onMain || newList) mainScreen();
+    if (!quiet && !newList) toast(state.items.length > before ? "New tasks in the inbox." : "Up to date.");
   } catch (e) {
     if (!quiet) toast(e.message, true);
     else toast("Offline: showing the copy on this phone.", true);
   }
+}
+
+// ---- inbox ------------------------------------------------------------------------------
+//
+// Other tools (the sending script on the Mac) lock new tasks to the inbox's public key and
+// write each one as a file in the inbox folder next to the list. The app opens them, shows
+// who signed each one, and adds only those the owner keeps. Kept and dismissed items are
+// removed from GitHub when the owner saves.
+
+const MAX_INBOX = 50;
+
+function inboxDir() {
+  const p = state.settings.path || "tasks/tasks.enc.json";
+  const i = p.lastIndexOf("/");
+  return (i > 0 ? p.slice(0, i) + "/" : "") + "inbox";
+}
+
+const inboxDirty = () => !same(state.inbox, state.savedInbox);
+
+async function applyInbox(meta) {
+  state.inbox = meta ? clone(meta) : null;
+  state.savedInbox = clone(state.inbox);
+  await openInboxKeys();
+}
+
+// Opens the inbox's keys and checks that the public key in the file is really this inbox's.
+// The public key sits outside the encryption, so someone who can write to the repository
+// could swap it. If they did, put the right one back and say so.
+async function openInboxKeys() {
+  state.inboxKeys = null;
+  state.inboxWarning = "";
+  if (!state.inbox) return;
+  let keys;
+  try {
+    keys = await C.decryptJSON(state.dk, state.inbox.keys);
+    keys.senders = Array.isArray(keys.senders) ? keys.senders : [];
+    const real = I.publicOf(keys.privateJwk);
+    let shown = null;
+    try {
+      shown = I.publicOf(state.inbox.publicKey);
+    } catch (_) {}
+    if (!same(real, shown)) {
+      state.inbox = { ...state.inbox, publicKey: real };
+      state.inboxWarning = "The inbox key in your list's file had been changed on GitHub. The app has put the right one back. Save to fix it on GitHub.";
+    }
+  } catch (_) {
+    state.inboxWarning = "The inbox keys in your list's file can't be opened. Set up the inbox again in Settings.";
+    return;
+  }
+  state.inboxKeys = keys;
+}
+
+async function refreshInbox() {
+  try {
+    await loadInbox();
+    if (state.onMain) mainScreen();
+  } catch (_) {}
+}
+
+async function loadInbox() {
+  if (!state.inboxKeys) {
+    state.items = [];
+    return;
+  }
+  const { repo, branch } = state.settings;
+  let files;
+  try {
+    files = await gh("GET", `/repos/${repo}/contents/${encPath(inboxDir())}?ref=${encodeURIComponent(branch)}`);
+  } catch (e) {
+    if (e.status === 404) {
+      state.items = [];
+      return;
+    }
+    throw e;
+  }
+  files = (Array.isArray(files) ? files : []).filter((f) => f.type === "file" && /\.json$/.test(f.name)).slice(0, MAX_INBOX);
+  const have = new Set(state.work.tasks.map((t) => t.id));
+  state.items = await Promise.all(files.map((f) => readItem(f, have)));
+  // Kept before but not yet cleared from GitHub (the app was left before saving).
+  for (const it of state.items) if (it.already && !state.decided.has(it.path)) state.decided.set(it.path, { sha: it.sha, action: "kept", title: it.task ? it.task.title : "" });
+}
+
+async function readItem(f, have) {
+  const { repo, branch } = state.settings;
+  const id = "in-" + f.name.replace(/\.json$/, "").replace(/[^\w-]/g, "").slice(0, 40);
+  const it = { path: f.path, sha: f.sha, id, kind: "bad", addedBy: "", already: have.has(id) };
+  try {
+    if (f.size > I.MAX_ITEM_BYTES) throw new Error("Too large to open.");
+    const j = await gh("GET", `/repos/${repo}/contents/${encPath(f.path)}?ref=${encodeURIComponent(branch)}`);
+    const item = JSON.parse(C.utf8d(C.b64d(j.content.replace(/\s/g, ""))));
+    const o = await I.openItem(item, state.inboxKeys.privateJwk);
+    it.task = cleanTask(o.task, id);
+    it.sentAt = o.sentAt;
+    it.sender = o.sender;
+    it.kind = trusted(o.sender) ? "ok" : "unknown";
+  } catch (e) {
+    it.error = e.message || String(e);
+  }
+  try {
+    const c = await gh("GET", `/repos/${repo}/commits?path=${encodeURIComponent(f.path)}&sha=${encodeURIComponent(branch)}&per_page=1`);
+    if (c[0]) it.addedBy = (c[0].author && c[0].author.login) || (c[0].commit && c[0].commit.author && c[0].commit.author.name) || "";
+  } catch (_) {}
+  return it;
+}
+
+function trusted(sender) {
+  return !!(state.inboxKeys && sender && state.inboxKeys.senders.some((s) => same(I.publicOf(s.publicKey), sender.publicKey)));
+}
+
+// A sender's task, cut down to the list's own fields. The status always starts as not started.
+function cleanTask(t, id) {
+  const str = (v, n) => String(v == null ? "" : v).trim().slice(0, n);
+  const lines = (a) => (Array.isArray(a) ? a : []).map((x) => str(x, 500)).filter(Boolean).slice(0, 20);
+  return {
+    id,
+    title: str(t.title, 300) || "(no title)",
+    issues: (Array.isArray(t.issues) ? t.issues : []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 10),
+    status: "not started",
+    due: /^\d{4}-\d{2}-\d{2}$/.test(String(t.due || "")) ? t.due : "",
+    people: lines(t.people),
+    help: lines(t.help),
+  };
+}
+
+const waitingItems = () => state.items.filter((it) => !state.decided.has(it.path));
+
+function decide(it, action) {
+  state.decided.set(it.path, { sha: it.sha, action, title: it.task ? it.task.title : "unreadable item" });
+  if (action === "kept") {
+    state.work.tasks.push(clone(it.task));
+    state.open.add(it.id);
+  }
+  storeDraft();
+  waitingItems().length ? inboxScreen() : mainScreen();
+}
+
+async function trustSender(sender) {
+  const ok = await ask(
+    "Trust this sender?",
+    h(
+      "div",
+      null,
+      h("p", null, `${sender.name || "Unnamed sender"}`),
+      h("p", { class: "phrase" }, sender.fingerprint),
+      h("p", { class: "muted" }, "Only if this matches the fingerprint the sender showed you somewhere else, such as on your Mac. Tasks it signs will then show as trusted. You still keep or dismiss each one.")
+    ),
+    "Trust"
+  );
+  if (!ok) return;
+  state.inboxKeys.senders.push({ name: sender.name, publicKey: sender.publicKey, fingerprint: sender.fingerprint, added: todayISO() });
+  state.inbox = { ...state.inbox, keys: await C.encryptJSON(state.dk, state.inboxKeys) };
+  for (const it of state.items) if (it.kind === "unknown" && trusted(it.sender)) it.kind = "ok";
+  await storeDraft();
+  inboxScreen();
+}
+
+function inboxScreen() {
+  const items = waitingItems();
+  const card = (it) => {
+    const t = it.task;
+    const from =
+      it.kind === "ok"
+        ? h("p", { class: "ok" }, `From ${it.sender.name || "trusted sender"} · signed and trusted`)
+        : it.kind === "unknown"
+          ? h("p", { class: "warn" }, `Unknown sender: ${it.sender.name || "no name"} · ${it.sender.fingerprint}. Trust it only if you set it up yourself.`)
+          : h("p", { class: "warn bad" }, `Can't be opened: ${it.error}`);
+    const added = h("p", { class: "muted" }, [it.addedBy ? `Put on GitHub by ${it.addedBy}` : "", it.sentAt ? ` · ${it.sentAt.slice(0, 10)}` : ""].join(""));
+    const body = t
+      ? [
+          h("p", { class: "title" }, t.title),
+          t.due ? h("p", { class: "muted" }, "Due " + shortDate(t.due)) : null,
+          t.people.length ? [h("h4", null, "Talk to"), h("ul", null, t.people.map((p) => h("li", null, linkify(p))))] : null,
+          t.help.length ? [h("h4", null, "Helps to know"), h("ul", null, t.help.map((p) => h("li", null, linkify(p))))] : null,
+          t.issues.length ? h("p", { class: "muted" }, "Issues: " + t.issues.map((n) => "#" + n).join(", ")) : null,
+        ]
+      : null;
+    const buttons =
+      it.kind === "ok"
+        ? [h("button", { class: "ghost", onclick: () => decide(it, "dismissed") }, "Dismiss"), h("button", { class: "primary", onclick: () => decide(it, "kept") }, "Keep")]
+        : it.kind === "unknown"
+          ? [h("button", { class: "ghost", onclick: () => decide(it, "dismissed") }, "Dismiss"), h("button", { onclick: () => trustSender(it.sender) }, "Trust sender…")]
+          : [h("button", { class: "danger", onclick: () => decide(it, "deleted") }, "Delete")];
+    return h("li", { class: "card inbox-item" }, h("div", { class: "card-body" }, from, body, added, h("div", { class: "row end" }, buttons)));
+  };
+  screen(
+    h("header", { class: "top" }, h("div", null, h("h1", null, "Inbox"), h("p", { class: "sub" }, `${items.length} waiting`)), h("button", { class: "ghost", onclick: mainScreen }, "Back")),
+    h(
+      "main",
+      { class: "pad" },
+      h("p", { class: "muted" }, "Kept tasks go to the end of your list. Nothing is saved, and nothing leaves the inbox on GitHub, until you review and save."),
+      items.length ? h("ol", { class: "tasks" }, items.map(card)) : h("p", { class: "empty" }, "The inbox is empty.")
+    )
+  );
 }
 
 // The data key normally stays the same. Check it still opens the remote copy.
@@ -600,7 +829,8 @@ function mainScreen() {
     mainScreen();
   };
 
-  const pending = dirty() ? changes() : [];
+  const pending = pendingChanges();
+  const waiting = waitingItems().length;
   const bar = pending.length
     ? h(
         "div",
@@ -627,6 +857,8 @@ function mainScreen() {
     tokenDaysLeft() !== null && tokenDaysLeft() <= 7
       ? h("button", { class: "notice" + (tokenDaysLeft() < 0 ? " bad" : ""), onclick: settingsScreen }, "GitHub token: " + tokenExpiryText() + " Tap to change it.")
       : null,
+    state.inboxWarning ? h("button", { class: "notice bad", onclick: settingsScreen }, state.inboxWarning) : null,
+    waiting ? h("button", { class: "notice", onclick: inboxScreen }, `📥 ${waiting} new task${waiting > 1 ? "s" : ""} in the inbox. Tap to review.`) : null,
     h("div", { class: "progress", "aria-hidden": "true" }, h("div", { style: `width:${tasks.length ? (100 * done) / tasks.length : 0}%` })),
     h(
       "nav",
@@ -653,6 +885,21 @@ function mainScreen() {
     h("button", { class: "fab", "aria-label": "Add task", onclick: () => editScreen(null) }, "+"),
     bar
   );
+  state.onMain = true;
+}
+
+// Everything waiting to be saved: list changes, inbox decisions and inbox key changes.
+function pendingChanges() {
+  const out = dirty() ? changes() : [];
+  let cleared = 0;
+  for (const d of state.decided.values()) {
+    if (d.action === "dismissed") out.push(["remove", `Inbox: dismissed "${d.title}"`]);
+    else if (d.action === "deleted") out.push(["remove", "Inbox: deleted an item that couldn't be opened"]);
+    cleared++;
+  }
+  if (cleared) out.push(["move", `Inbox: clear ${cleared} item${cleared > 1 ? "s" : ""} from GitHub`]);
+  if (inboxDirty()) out.push(["edit", "Inbox keys: trusted senders changed, or the inbox key put back"]);
+  return out;
 }
 
 function statusClass(s) {
@@ -814,12 +1061,34 @@ async function moveTo(i) {
 async function discard() {
   if (await ask("Undo all changes?", h("p", null, "Goes back to the list as saved on GitHub."), "Undo all", true)) {
     state.work = clone(state.base);
+    state.decided.clear();
+    state.inbox = clone(state.savedInbox);
+    await openInboxKeys();
+    await loadInbox().catch(() => {});
     changed();
   }
 }
 
+async function clearDecided() {
+  const { repo, branch } = state.settings;
+  let failed = 0;
+  for (const [path, d] of [...state.decided]) {
+    try {
+      await gh("DELETE", `/repos/${repo}/contents/${encPath(path)}`, { message: "Clear inbox item", sha: d.sha, branch });
+    } catch (e) {
+      if (e.status !== 404) {
+        failed++;
+        continue;
+      }
+    }
+    state.decided.delete(path);
+    state.items = state.items.filter((it) => it.path !== path);
+  }
+  return failed;
+}
+
 async function review() {
-  const list = changes();
+  const list = pendingChanges();
   const icons = { add: "＋", remove: "−", done: "✓", status: "●", move: "↕", edit: "✎" };
   const ok = await ask(
     "Save these changes to GitHub?",
@@ -834,11 +1103,17 @@ async function review() {
   if (!ok) return;
   state.busy++;
   try {
-    const env = await envelope(state.work);
-    state.sha = await putRemote(env, state.sha, "Update encrypted task list");
-    state.base = clone(state.work);
-    await storeVault();
-    toast("Saved to GitHub.");
+    if (dirty() || inboxDirty()) {
+      const env = await envelope(state.work);
+      state.sha = await putRemote(env, state.sha, "Update encrypted task list");
+      state.base = clone(state.work);
+      state.savedInbox = clone(state.inbox);
+      state.inboxWarning = "";
+      await storeVault();
+    }
+    // The list is saved; now clear the inbox items that were kept or dismissed.
+    const failed = await clearDecided();
+    toast(failed ? `Saved. ${failed} inbox item${failed > 1 ? "s" : ""} couldn't be cleared; they'll be offered again.` : "Saved to GitHub.", !!failed);
     mainScreen();
   } catch (e) {
     toast(conflictError(e).message, true);
@@ -913,6 +1188,80 @@ function editScreen(id) {
 }
 
 // ---- settings ---------------------------------------------------------------------------
+
+function inboxSettings() {
+  const setup = h("button", { class: "wide" }, state.inbox ? "Set up the inbox again" : "Set up the inbox");
+  setup.onclick = busy(setup, "Working…", async () => {
+    if (state.inbox && !(await ask("Replace the inbox key?", h("p", null, "Tasks already waiting in the inbox can't be opened after this, and each sender must be paired again."), "Replace", true))) return;
+    if (!(await ask("Save the inbox key to GitHub?", h("p", null, "Adds the inbox's public key to your list's file, so senders you trust can lock new tasks to it. The list itself doesn't change."), "Save"))) return;
+    const k = await I.newInboxKeys();
+    const keys = { privateJwk: k.privateJwk, senders: state.inboxKeys ? state.inboxKeys.senders : [] };
+    const old = [state.inbox, state.inboxKeys, state.inboxWarning];
+    state.inbox = { publicKey: k.publicJwk, keys: await C.encryptJSON(state.dk, keys), created: todayISO() };
+    state.inboxKeys = keys;
+    state.inboxWarning = "";
+    try {
+      await saveWraps(state.wraps, "Set up the inbox of the encrypted task list");
+    } catch (e) {
+      [state.inbox, state.inboxKeys, state.inboxWarning] = old;
+      throw e;
+    }
+    await loadInbox().catch(() => {});
+    toast("Inbox set up.");
+    settingsScreen();
+  });
+
+  if (!state.inbox || !state.inboxKeys) {
+    return h(
+      "section",
+      null,
+      h("h3", null, "Inbox for new tasks"),
+      state.inboxWarning ? h("p", { class: "warn bad" }, state.inboxWarning) : null,
+      h("p", { class: "muted" }, "Lets a sender you trust, such as Claude on your Mac, add tasks for you to review. Senders can lock tasks to the inbox but can't read your list."),
+      setup
+    );
+  }
+
+  const fp = h("p", { class: "phrase" }, "…");
+  I.fingerprint(state.inbox.publicKey).then((x) => (fp.textContent = x));
+  const senders = state.inboxKeys.senders.map((sn) =>
+    h(
+      "li",
+      null,
+      `${sn.name || "Unnamed sender"} · ${sn.fingerprint}`,
+      h("small", null, " added " + (sn.added || "")),
+      " ",
+      h(
+        "button",
+        {
+          class: "link",
+          onclick: async () => {
+            if (!(await ask("Stop trusting this sender?", h("p", null, `${sn.name} · ${sn.fingerprint}. Its tasks will show as from an unknown sender. Save to make it final.`), "Stop trusting", true))) return;
+            state.inboxKeys.senders = state.inboxKeys.senders.filter((x) => x !== sn);
+            state.inbox = { ...state.inbox, keys: await C.encryptJSON(state.dk, state.inboxKeys) };
+            for (const it of state.items) if (it.kind === "ok" && !trusted(it.sender)) it.kind = "unknown";
+            await storeDraft();
+            settingsScreen();
+          },
+        },
+        "Remove"
+      )
+    )
+  );
+  return h(
+    "section",
+    null,
+    h("h3", null, "Inbox for new tasks"),
+    state.inboxWarning ? h("p", { class: "warn bad" }, state.inboxWarning) : null,
+    h("p", null, "Inbox fingerprint. A sender must show this same code before it sends anything:"),
+    fp,
+    h("p", null, `Inbox folder: ${inboxDir()}/`),
+    h("h4", null, "Trusted senders"),
+    senders.length ? h("ul", null, senders) : h("p", { class: "muted" }, "None yet. Trust a sender from its first task in the inbox, after checking its fingerprint."),
+    inboxDirty() ? h("p", { class: "warn" }, "Unsaved inbox changes. Go back and save.") : null,
+    setup
+  );
+}
 
 function settingsScreen() {
   const s = state.settings;
@@ -1014,6 +1363,8 @@ function settingsScreen() {
     }
   };
 
+  const inboxSection = inboxSettings();
+
   screen(
     h("header", { class: "top" }, h("h1", null, "Settings"), h("button", { class: "ghost", onclick: mainScreen }, "Back")),
     h(
@@ -1039,6 +1390,7 @@ function settingsScreen() {
         h("label", null, "New token expires on", newExp),
         tokBtn
       ),
+      inboxSection,
       h("section", null, h("h3", null, "This phone"), h("p", { class: "muted" }, "Locks the moment you leave the app. Unsaved changes are kept, encrypted."), exportBtn, forget)
     )
   );
